@@ -18,38 +18,86 @@ jobs:
       - name: Check real session refusal, timeout and paired snapshots
         shell: python
         run: |
-          import json, os, queue, secrets, subprocess, tempfile, threading, uuid
+          import json, os, platform, queue, re, secrets, struct, subprocess, sys, tempfile, threading, time, uuid
           from pathlib import Path
 
           assert os.environ['RUNNER_ENVIRONMENT'] == 'github-hosted'
           parent = Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
+          if not __debug__ or os.name != 'nt' or struct.calcsize('P') != 8:
+              raise RuntimeError('64-bit Windows with Python assertions enabled required')
+          print(json.dumps(dict(os='Windows', build=platform.version(), python=platform.python_version(),
+                                bits=64, hosted=True)), flush=True)
           root = Path(tempfile.mkdtemp(prefix='native-pg-', dir=parent))
           binaries = parent / 'pg181-functional-bin/pgsql/bin'
           data = root / 'cluster'
-          env = {k:v for k,v in os.environ.items() if not k.startswith('PG')}
+          share = binaries.parent / 'share'
+          keep = {'SYSTEMROOT','WINDIR','COMSPEC','PATH','PATHEXT','TEMP','TMP','USERNAME',
+                  'USERDOMAIN','USERPROFILE','APPDATA','LOCALAPPDATA','HOMEDRIVE','HOMEPATH','SYSTEMDRIVE'}
+          env = {k:v for k,v in os.environ.items() if k.upper() in keep}
+          env.update(PATH=str(binaries)+os.pathsep+env['PATH'], LC_ALL='C', LANG='C')
           env.update(PGHOST='127.0.0.1', PGPORT='55479', PGUSER='fixture_owner',
                      PGCONNECT_TIMEOUT='3', PGPASSWORD=secrets.token_hex(24))
           pwfile = root / 'init.pw'
-          pwfile.write_text(env['PGPASSWORD']+'\n', encoding='ascii')
+
           procs = []
 
-          def tool(name, *args, timeout=45):
-              return subprocess.run([str(binaries/(name+'.exe')), *args], env=env, check=True,
-                                    capture_output=True, text=True, timeout=timeout)
+          # Public diagnostics are a projection onto known messages. Never log raw
+          # child output, the command line, credentials, paths or server logs.
+          phrases = (
+              'permission denied','access is denied','access denied','no such file or directory',
+              'could not open','could not access','could not create','could not change permissions',
+              'could not execute','could not find','failed to start','could not load',
+              'could not read','could not write','could not locate','exited with exit code',
+              'running bootstrap script','initializing the database cluster','creating subdirectories',
+              'fixing permissions','performing post-bootstrap initialization','selecting default',
+              'invalid locale','cannot be run as administrator','not a valid win32 application',
+              'the specified module could not be found','the system cannot find','out of memory',
+              'no space left','already exists','not empty','removing contents','child process',
+              'creating configuration files','could not determine','fatal','error','warning',
+              'postgres.bki','postgresql.conf.sample','pg_hba.conf.sample','postgres.exe','initdb.exe')
+          def stream_summary(raw):
+              text = raw.decode('utf-8','replace') if isinstance(raw,bytes) else (raw or '')
+              lines = text.splitlines()
+              def project(line):
+                  line = line.lower()
+                  return [p for p in phrases if p in line] or ['suppressed']
+              return dict(lines=len(lines), first=[project(x) for x in lines[:3]],
+                          last=[project(x) for x in lines[max(3,len(lines)-8):]])
+          def report(name, phase, rc, out, err):
+              print(json.dumps(dict(tool=name, phase=phase, exitCode=rc,
+                                    stdout=stream_summary(out), stderr=stream_summary(err))), flush=True)
+
+          def tool(name, *args, timeout=45, expected_error=None, phase='run'):
+              try:
+                  result = subprocess.run([str(binaries/(name+'.exe')), *args], env=env,
+                                          capture_output=True, text=True, encoding='utf-8',
+                                          errors='replace', stdin=subprocess.DEVNULL, timeout=timeout)
+              except subprocess.TimeoutExpired as exc:
+                  report(name, 'timeout', None, exc.stdout, exc.stderr)
+                  raise RuntimeError(name+' timed out') from None
+              except OSError as exc:
+                  print(json.dumps(dict(tool=name, phase='launch', winerror=exc.winerror)), flush=True)
+                  raise RuntimeError(name+' launch failed') from None
+              if result.returncode:
+                  if (expected_error and result.returncode == 1 and
+                      re.search(r'(?m)^ERROR:\s+'+re.escape(expected_error)+r':', result.stderr)):
+                      return expected_error
+                  report(name, phase, result.returncode, result.stdout, result.stderr)
+                  raise RuntimeError(name+' failed') from None
+              if expected_error:
+                  raise RuntimeError(name+' unexpectedly succeeded')
+              return result
 
           def query(db, sql, expected_error=None):
-              try:
-                  return tool('psql','-XAtq','-w','-v','ON_ERROR_STOP=1','-v','VERBOSITY=verbose',
-                              '-d',db,'-c',sql,timeout=15).stdout.strip()
-              except subprocess.CalledProcessError as exc:
-                  if expected_error and ('ERROR:  '+expected_error+':') in exc.stderr:
-                      return expected_error
-                  raise RuntimeError('unexpected psql error: '+exc.stderr[:450]) from None
+              result = tool('psql','-XAtq','-w','-v','ON_ERROR_STOP=1','-v','VERBOSITY=verbose',
+                            '-d',db,'-c',sql,timeout=15,expected_error=expected_error)
+              return result if expected_error else result.stdout.strip()
 
           class Session:
               def __init__(self, db):
                   self.p = subprocess.Popen([str(binaries/'psql.exe'),'-XAtq','-w','-v','ON_ERROR_STOP=1','-d',db],
                                             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace",
                                             text=True, bufsize=1)
                   procs.append(self.p)
                   self.lines = queue.Queue()
@@ -74,7 +122,36 @@ jobs:
 
           started=False
           try:
-              tool('initdb','-D',str(data),'-U','fixture_owner','--auth=scram-sha-256',
+              # Exercise the real runner token and the pinned executable loader before initdb.
+              for name in ('initdb','postgres','pg_ctl','psql'):
+                  version = tool(name,'--version',phase='loader').stdout.strip()
+                  if not re.search(r'\b18\.1\b', version):
+                      raise RuntimeError(name+' version mismatch')
+              for required in ('postgres.bki','postgresql.conf.sample','pg_hba.conf.sample'):
+                  with (share/required).open('rb') as f:
+                      if not f.read(1): raise RuntimeError('empty package dependency '+required)
+              # Keep the private runner directory. Allow just this user to pass
+              # Modify to child objects when initdb drops the Administrators SID.
+              acl = subprocess.run(['powershell.exe','-NoProfile','-NonInteractive','-Command',
+                  "$ErrorActionPreference='Stop'; $id=[Security.Principal.WindowsIdentity]::GetCurrent().User; "
+                  "$p=(Get-Location).Path; $a=Get-Acl -LiteralPath $p; "
+                  "$r=[Security.AccessControl.FileSystemAccessRule]::new($id,'Modify','ContainerInherit,ObjectInherit','None','Allow'); "
+                  "$a.AddAccessRule($r); Set-Acl -LiteralPath $p -AclObject $a; "
+                  "$match=(Get-Acl -LiteralPath $p).GetAccessRules($true,$false,[Security.Principal.SecurityIdentifier]) | "
+                  "Where-Object { $_.IdentityReference -eq $id -and $_.AccessControlType -eq 'Allow' -and "
+                  "($_.InheritanceFlags -band 3) -eq 3 -and ($_.FileSystemRights -band 197055) -eq 197055 }; "
+                  "if (-not $match) { throw 'private ACL readback failed' }"],
+                  cwd=root,env=env,capture_output=True,timeout=15)
+              if acl.returncode:
+                  report('private-acl','readback',acl.returncode,acl.stdout,acl.stderr)
+                  raise RuntimeError('private root ACL failed')
+              probe = root/'write.check'
+              probe.write_bytes(b'fixture')
+              if probe.read_bytes()!=b'fixture': raise RuntimeError('private directory readback failed')
+              probe.unlink()
+              print('Pinned loaders, package inputs and private scratch read/write/delete verified.',flush=True)
+              pwfile.write_text(env['PGPASSWORD']+'\n', encoding='ascii')
+              tool('initdb','-L',str(share),'-D',str(data),'-U','fixture_owner','--auth=scram-sha-256',
                    '--pwfile='+str(pwfile),'--encoding=UTF8','--no-locale',timeout=120)
               pwfile.unlink()
               tool('pg_ctl','-D',str(data),'-l',str(root/'postgres.log'),'-o',
@@ -91,7 +168,13 @@ jobs:
               assert target.call('SELECT current_database();')==['lab_target']
               assert query('postgres','DROP DATABASE lab_target','55006')=='55006'
               assert query('postgres',catalog).splitlines()==baseline
+              backend_pid,=target.call('SELECT pg_backend_pid();')
+              if not backend_pid.isascii() or not backend_pid.isdigit(): raise RuntimeError('invalid backend PID')
               target.disconnect()
+              deadline=time.monotonic()+10
+              while query('postgres','SELECT count(*) FROM pg_stat_activity WHERE pid='+backend_pid)!='0':
+                  if time.monotonic()>=deadline: raise RuntimeError('disconnected backend still visible')
+                  time.sleep(0.2)
               timed=Session('postgres')
               timed.call("SET statement_timeout = '1500ms';")
               timed.call(r'\set ON_ERROR_STOP off')
@@ -108,7 +191,6 @@ jobs:
 
               sources={}
               snapshots={}
-              import re
               for db in ('lab_a','lab_b'):
                   query(db,'CREATE TABLE epoch(v integer); INSERT INTO epoch VALUES (1)')
                   sources[db]=Session(db)
@@ -123,11 +205,12 @@ jobs:
                   reader.call('COMMIT;')
                   assert reader.call('SELECT v FROM epoch;')==['2']
                   source.call('ROLLBACK;')
-                  assert query(db,begin,'22023')=='22023'
+                  assert query(db,begin,'42704')=='42704'
               print(json.dumps(dict(postgres='18.1',busySqlstate='55006',timeoutSqlstate='57014',
                                     exactCatalogueDelta=True,heldSnapshots=2,expiredSnapshotsRejected=2,
                                     productionResourceQualification=False)))
           finally:
+              pwfile.unlink(missing_ok=True)
               for proc in procs:
                   if proc.poll() is None: proc.kill()
                   proc.wait(timeout=5)
