@@ -1,0 +1,134 @@
+name: Disposable PostgreSQL 18.1 functional check
+on: workflow_dispatch
+permissions: {}
+jobs:
+  native-sql:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Verify Windows PostgreSQL binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
+          $pkg = Join-Path $env:RUNNER_TEMP 'pg181-functional.zip'
+          Invoke-WebRequest 'https://get.enterprisedb.com/postgresql/postgresql-18.1-1-windows-x64-binaries.zip' -OutFile $pkg
+          if ((Get-FileHash $pkg -Algorithm SHA256).Hash -ne 'B2A7302ECB78088209EDD96A936EC360FC12C58EC27DC8CC4E8CE5AEFB9F8D3B') { throw 'Package fingerprint mismatch' }
+          Expand-Archive -LiteralPath $pkg -DestinationPath (Join-Path $env:RUNNER_TEMP 'pg181-functional-bin')
+      - name: Check real session refusal, timeout and paired snapshots
+        shell: python
+        run: |
+          import json, os, queue, secrets, subprocess, tempfile, threading, uuid
+          from pathlib import Path
+
+          assert os.environ['RUNNER_ENVIRONMENT'] == 'github-hosted'
+          parent = Path(os.environ['RUNNER_TEMP']).resolve(strict=True)
+          root = Path(tempfile.mkdtemp(prefix='native-pg-', dir=parent))
+          binaries = parent / 'pg181-functional-bin/pgsql/bin'
+          data = root / 'cluster'
+          env = {k:v for k,v in os.environ.items() if not k.startswith('PG')}
+          env.update(PGHOST='127.0.0.1', PGPORT='55479', PGUSER='fixture_owner',
+                     PGCONNECT_TIMEOUT='3', PGPASSWORD=secrets.token_hex(24))
+          pwfile = root / 'init.pw'
+          pwfile.write_text(env['PGPASSWORD']+'\n', encoding='ascii')
+          procs = []
+
+          def tool(name, *args, timeout=45):
+              return subprocess.run([str(binaries/(name+'.exe')), *args], env=env, check=True,
+                                    capture_output=True, text=True, timeout=timeout)
+
+          def query(db, sql, expected_error=None):
+              try:
+                  return tool('psql','-XAtq','-w','-v','ON_ERROR_STOP=1','-v','VERBOSITY=verbose',
+                              '-d',db,'-c',sql,timeout=15).stdout.strip()
+              except subprocess.CalledProcessError as exc:
+                  if expected_error and ('ERROR:  '+expected_error+':') in exc.stderr:
+                      return expected_error
+                  raise RuntimeError('unexpected psql error: '+exc.stderr[:450]) from None
+
+          class Session:
+              def __init__(self, db):
+                  self.p = subprocess.Popen([str(binaries/'psql.exe'),'-XAtq','-w','-v','ON_ERROR_STOP=1','-d',db],
+                                            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            text=True, bufsize=1)
+                  procs.append(self.p)
+                  self.lines = queue.Queue()
+                  def read():
+                      for line in self.p.stdout:
+                          self.lines.put(line.rstrip('\r\n'))
+                      self.lines.put(None)
+                  threading.Thread(target=read,daemon=True).start()
+              def call(self,sql):
+                  marker=uuid.uuid4().hex
+                  self.p.stdin.write(sql+'\n\\echo '+marker+'\n')
+                  self.p.stdin.flush()
+                  rows=[]
+                  while True:
+                      line=self.lines.get(timeout=12)
+                      if line is None: raise RuntimeError('session exited')
+                      if line==marker: return rows
+                      rows.append(line)
+              def disconnect(self):
+                  self.p.kill()
+                  self.p.wait(timeout=5)
+
+          started=False
+          try:
+              tool('initdb','-D',str(data),'-U','fixture_owner','--auth=scram-sha-256',
+                   '--pwfile='+str(pwfile),'--encoding=UTF8','--no-locale',timeout=120)
+              pwfile.unlink()
+              tool('pg_ctl','-D',str(data),'-l',str(root/'postgres.log'),'-o',
+                   '-h 127.0.0.1 -p 55479','-t','30','-w','start')
+              started=True
+              assert Path(query('postgres','SHOW data_directory')).resolve()==data.resolve()
+              assert query('postgres','SHOW server_version_num')=='180001'
+              assert query('postgres','SHOW listen_addresses')=='127.0.0.1'
+              for db in ('lab_target','lab_a','lab_b'):
+                  query('postgres','CREATE DATABASE '+db)
+              catalog='SELECT oid,datname FROM pg_database ORDER BY oid'
+              baseline=query('postgres',catalog).splitlines()
+              target=Session('lab_target')
+              assert target.call('SELECT current_database();')==['lab_target']
+              assert query('postgres','DROP DATABASE lab_target','55006')=='55006'
+              assert query('postgres',catalog).splitlines()==baseline
+              target.disconnect()
+              timed=Session('postgres')
+              timed.call("SET statement_timeout = '1500ms';")
+              timed.call(r'\set ON_ERROR_STOP off')
+              blocker=Session('postgres')
+              blocker.call('BEGIN; LOCK TABLE pg_catalog.pg_database IN ACCESS EXCLUSIVE MODE;')
+              try:
+                  # Use the established backend; new logins also need the locked catalogue.
+                  assert timed.call('DROP DATABASE lab_target;\n' + r'\echo :SQLSTATE') == ['57014']
+              finally:
+                  blocker.call('ROLLBACK;')
+              assert query('postgres',catalog).splitlines()==baseline
+              query('postgres','DROP DATABASE lab_target')
+              assert query('postgres',catalog).splitlines()==[r for r in baseline if not r.endswith('|lab_target')]
+
+              sources={}
+              snapshots={}
+              import re
+              for db in ('lab_a','lab_b'):
+                  query(db,'CREATE TABLE epoch(v integer); INSERT INTO epoch VALUES (1)')
+                  sources[db]=Session(db)
+                  snapshots[db],=sources[db].call('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SELECT pg_export_snapshot();')
+                  assert re.fullmatch(r'[0-9a-fA-F]+-[0-9a-fA-F]+-[0-9]+',snapshots[db])
+              # The two fixture DBs have no other writers before both cuts are held.
+              for db in sources: query(db,'UPDATE epoch SET v=2')
+              for db,source in sources.items():
+                  reader=Session(db)
+                  begin="BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET TRANSACTION SNAPSHOT '%s';" % snapshots[db]
+                  assert reader.call(begin+' SELECT v FROM epoch;')==['1']
+                  reader.call('COMMIT;')
+                  assert reader.call('SELECT v FROM epoch;')==['2']
+                  source.call('ROLLBACK;')
+                  assert query(db,begin,'22023')=='22023'
+              print(json.dumps(dict(postgres='18.1',busySqlstate='55006',timeoutSqlstate='57014',
+                                    exactCatalogueDelta=True,heldSnapshots=2,expiredSnapshotsRejected=2,
+                                    productionResourceQualification=False)))
+          finally:
+              for proc in procs:
+                  if proc.poll() is None: proc.kill()
+                  proc.wait(timeout=5)
+              if started: tool('pg_ctl','-D',str(data),'-m','fast','-w','stop')
